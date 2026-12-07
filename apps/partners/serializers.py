@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from apps.catalogue.models import Service
+from apps.core.storage import validate_document_file
 from apps.core.utils import mask_number, sha256
 
 from .models import (
@@ -84,8 +85,8 @@ class PartnerDocumentSerializer(serializers.ModelSerializer):
         if number:
             attrs["number_masked"] = mask_number(number, 4)  # Aadhaar etc: keep last 4 only
         f = attrs.get("file")
-        if f and f.size > 5 * 1024 * 1024:
-            raise serializers.ValidationError({"file": "Max file size is 5 MB."})
+        if f and (err := validate_document_file(f)):
+            raise serializers.ValidationError({"file": err})
         return attrs
 
 
@@ -147,6 +148,9 @@ class CoworkerDocumentSerializer(serializers.ModelSerializer):
         number = attrs.pop("number", None)
         if number:
             attrs["number_masked"] = mask_number(number, 4)
+        f = attrs.get("file")
+        if f and (err := validate_document_file(f)):
+            raise serializers.ValidationError({"file": err})
         return attrs
 
 
