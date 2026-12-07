@@ -4,6 +4,7 @@ from django.utils import timezone
 
 from apps.catalogue.models import Service, ServiceItem
 from apps.core.models import TimeStampedModel
+from apps.core.storage import private_storage
 
 
 class VerificationStatus(models.TextChoices):
@@ -122,7 +123,7 @@ class PartnerDocument(TimeStampedModel):
     ]
     partner = models.ForeignKey(AreaPartner, on_delete=models.CASCADE, related_name="documents")
     doc_type = models.CharField(max_length=30, choices=DOC_TYPES)
-    file = models.FileField(upload_to="private/partner_docs/")
+    file = models.FileField(upload_to="private/partner_docs/", storage=private_storage)
     number_masked = models.CharField(max_length=30, blank=True)
     expiry_date = models.DateField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=DocumentStatus.choices, default=DocumentStatus.PENDING)
@@ -206,7 +207,7 @@ class CoworkerDocument(TimeStampedModel):
     ]
     coworker = models.ForeignKey(Coworker, on_delete=models.CASCADE, related_name="documents")
     doc_type = models.CharField(max_length=30, choices=DOC_TYPES)
-    file = models.FileField(upload_to="private/coworker_docs/")
+    file = models.FileField(upload_to="private/coworker_docs/", storage=private_storage)
     number_masked = models.CharField(max_length=30, blank=True)
     expiry_date = models.DateField(null=True, blank=True)
     status = models.CharField(max_length=20, choices=DocumentStatus.choices, default=DocumentStatus.PENDING)

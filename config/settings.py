@@ -101,6 +101,21 @@ STORAGES = {
 }
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
+
+# File storage: local disk (default) or S3 (USE_S3=true). On EC2 prefer an IAM role over access keys.
+USE_S3 = env_bool("USE_S3", False)
+PRIVATE_URL_EXPIRE_SECONDS = int(os.getenv("PRIVATE_URL_EXPIRE_SECONDS", "300"))
+if USE_S3:
+    AWS_STORAGE_BUCKET_NAME = os.environ["AWS_STORAGE_BUCKET_NAME"]
+    AWS_S3_REGION_NAME = os.getenv("AWS_S3_REGION_NAME", "ap-southeast-2")
+    AWS_S3_SIGNATURE_VERSION = "s3v4"
+    AWS_DEFAULT_ACL = None
+    AWS_S3_FILE_OVERWRITE = False
+    # Public images (logos, avatars, service images) under media/; bucket policy allows public read of media/* only.
+    STORAGES["default"] = {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {"location": "media", "querystring_auth": False},
+    }
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 REST_FRAMEWORK = {
@@ -134,7 +149,19 @@ CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS", "http://localhost:5173")
 OTP_DEBUG = env_bool("OTP_DEBUG", False)
 OTP_TTL_SECONDS = int(os.getenv("OTP_TTL_SECONDS", "300"))
 OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
-SMS_BACKEND = os.getenv("SMS_BACKEND", "console")  # console | msg91 (to integrate)
+SMS_BACKEND = os.getenv("SMS_BACKEND", "console")  # console | msg91 | fast2sms | twilio
+MSG91_AUTH_KEY = os.getenv("MSG91_AUTH_KEY", "")
+MSG91_OTP_TEMPLATE_ID = os.getenv("MSG91_OTP_TEMPLATE_ID", "")
+FAST2SMS_API_KEY = os.getenv("FAST2SMS_API_KEY", "")
+FAST2SMS_ROUTE = os.getenv("FAST2SMS_ROUTE", "otp")  # otp | dlt
+FAST2SMS_SENDER_ID = os.getenv("FAST2SMS_SENDER_ID", "")
+FAST2SMS_DLT_MESSAGE_ID = os.getenv("FAST2SMS_DLT_MESSAGE_ID", "")
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
+TWILIO_FROM = os.getenv("TWILIO_FROM", "")
+if not DEBUG and (OTP_DEBUG or SMS_BACKEND == "console"):
+    import warnings
+    warnings.warn("Production settings: set OTP_DEBUG=false and a real SMS_BACKEND (msg91/fast2sms/twilio).")
 
 PAYMENT_GATEWAY = os.getenv("PAYMENT_GATEWAY", "mock")  # mock | razorpay
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")

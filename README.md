@@ -33,7 +33,16 @@ python manage.py runserver
 | Customer | 9000000005 | OTP |
 
 With `OTP_DEBUG=true` the OTP is returned in the `/auth/otp/send/` response and printed in the server console.
-**Set `OTP_DEBUG=false` and plug a real SMS provider in `apps/accounts/services.py::send_sms` before going live.**
+**Before going live set `OTP_DEBUG=false` and `SMS_BACKEND` to `msg91`, `fast2sms` or `twilio` (keys in `.env`, see `.env.example`).**
+
+| SMS_BACKEND | Needs | Notes |
+|---|---|---|
+| `console` | – | Prints OTP in server log (dev only) |
+| `msg91` | `MSG91_AUTH_KEY`, `MSG91_OTP_TEMPLATE_ID` | DLT-approved OTP template with `##OTP##` |
+| `fast2sms` | `FAST2SMS_API_KEY` (+ `FAST2SMS_SENDER_ID`, `FAST2SMS_DLT_MESSAGE_ID` for `FAST2SMS_ROUTE=dlt`) | `otp` route works without own DLT template |
+| `twilio` | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM` | Costlier for India |
+
+If the provider fails, `/auth/otp/send/` returns `502 SMS_FAILED`.
 
 ### Run tests
 
@@ -105,10 +114,19 @@ tests/             End-to-end API tests
 
 Send the token as `Authorization: Token <token>`.
 
+## File storage (KYC documents)
+
+KYC / licence / police-verification files are private. API responses give a link that expires after
+`PRIVATE_URL_EXPIRE_SECONDS` (default 5 min); `/media/private/` is never served directly.
+
+- `USE_S3=false` (dev): files on local disk, link = `/api/v1/private-files/<signed token>/`.
+- `USE_S3=true` (production): set `AWS_STORAGE_BUCKET_NAME` (+ region). KYC files go to `private/` (presigned
+  links), public images to `media/`. Keep *Block Public Access* on, or allow public read for `media/*` only —
+  never for `private/*`. On EC2 use an IAM role instead of access keys.
+
 ## Before production (pending)
 
-- Real SMS/WhatsApp provider; Razorpay keys (set `PAYMENT_GATEWAY=razorpay`) and webhook secret.
-- Private object storage (S3) with signed URLs for KYC documents (currently local `media/private/`).
+- SMS provider keys (code ready: msg91 / fast2sms / twilio); WhatsApp provider; Razorpay keys (set `PAYMENT_GATEWAY=razorpay`) and webhook secret.
 - Celery/Redis if `process_sla` needs to run more often than cron allows; FCM push.
 - PostGIS when territory exclusivity (BR-T1/T2) is switched back on.
 - GST/TDS/TCS treatment to be confirmed with the CA (currently GST only on platform fee and commission).

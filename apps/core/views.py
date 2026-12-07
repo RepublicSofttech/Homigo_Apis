@@ -1,3 +1,7 @@
+import mimetypes
+
+from django.core import signing
+from django.http import FileResponse
 from rest_framework import mixins, permissions, viewsets
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -82,3 +86,28 @@ class PublicStatsView(APIView):
             }
             cache.set("public_stats", data, 600)
         return Response(data)
+
+
+class PrivateFileView(APIView):
+    """Serves a private file from local disk when the signed link is valid (USE_S3=false only)."""
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request, token):
+        from .exceptions import BusinessError
+        from .storage import private_storage, read_token
+
+        try:
+            name = read_token(token)
+        except signing.SignatureExpired:
+            raise BusinessError("LINK_EXPIRED", "This document link has expired. Reload the page.", 403)
+        except signing.BadSignature:
+            raise BusinessError("INVALID_LINK", "Invalid document link.", 403)
+        storage = private_storage()
+        if not name.startswith("private/") or not storage.exists(name):
+            raise BusinessError("NOT_FOUND", "Document not found.", 404)
+        resp = FileResponse(storage.open(name, "rb"), content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
+        resp["Content-Disposition"] = "inline"
+        resp["Cache-Control"] = "private, no-store"
+        resp["X-Content-Type-Options"] = "nosniff"
+        return resp

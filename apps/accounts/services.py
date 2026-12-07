@@ -8,16 +8,9 @@ from apps.core.exceptions import BusinessError
 from apps.core.utils import random_otp, sha256
 
 from .models import OTPRequest
+from .sms import send_otp_sms, send_sms  # noqa: F401  (send_sms kept for other apps)
 
 log = logging.getLogger(__name__)
-
-
-def send_sms(phone, text):
-    """SMS provider hook. Replace 'console' with a real provider (MSG91 / Twilio) in production."""
-    if settings.SMS_BACKEND == "console":
-        log.info("SMS to %s: %s", phone, text)
-        return
-    raise NotImplementedError(f"SMS backend {settings.SMS_BACKEND} not configured")
 
 
 def issue_otp(phone):
@@ -27,7 +20,7 @@ def issue_otp(phone):
         phone=phone, code_hash=sha256(code),
         expires_at=timezone.now() + timedelta(seconds=settings.OTP_TTL_SECONDS),
     )
-    send_sms(phone, f"Your Homigo login OTP is {code}. Valid for 5 minutes.")
+    send_otp_sms(phone, code)
     return code
 
 
