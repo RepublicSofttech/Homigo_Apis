@@ -8,5 +8,6 @@ router.register("admin/settings", views.AppSettingViewSet, basename="admin-setti
 router.register("admin/audit-logs", views.AuditLogViewSet, basename="admin-audit")
 urlpatterns = [
     path("health/", views.HealthView.as_view()),
+    path("private-files/<str:token>/", views.PrivateFileView.as_view(), name="private-file"),
     path("public/stats/", views.PublicStatsView.as_view()),
 ] + router.urls
