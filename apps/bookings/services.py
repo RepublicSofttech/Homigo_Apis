@@ -478,6 +478,25 @@ def cancellation_fee(booking, by):
     return Decimal("0")
 
 
+def fee_to_pay_now(booking, fee):
+    """Part of the cancellation fee not covered by what the customer already paid."""
+    return max(money(fee) - money(booking.amount_paid), Decimal("0"))
+
+
+@transaction.atomic
+def cancel_after_fee_paid(booking, actor):
+    """Called when a "cancel_fee" payment succeeds: cancel with the fee that was paid. If the booking can no
+    longer be cancelled (e.g. the job already started), the fee payment is refunded."""
+    from apps.payments.services import refund_booking
+
+    booking = Booking.objects.select_for_update().get(pk=booking.pk)
+    reason = booking.cancel_reason or "Cancelled by customer"
+    if booking.status not in TRANSITIONS or S.CANCELLED not in TRANSITIONS[booking.status]:
+        refund_booking(booking, booking.amount_paid, "Booking could not be cancelled any more", actor)
+        return booking
+    return cancel(booking, actor, "customer", reason, fee=money(booking.amount_paid))
+
+
 def settle_customer_fee(booking, fee, reason, actor=None):
     """Keep the fee from what was paid and refund the rest. A fee that could not be taken (cash booking)
     becomes a due on the customer's next booking. The collected part is shared with the partner."""
@@ -579,8 +598,9 @@ def no_show(booking, actor, note="Customer not available"):
 
 
 @transaction.atomic
-def cancel(booking, actor, by, reason, waive_fee=False):
-    fee = Decimal("0") if waive_fee else cancellation_fee(booking, by)
+def cancel(booking, actor, by, reason, waive_fee=False, fee=None):
+    if fee is None:
+        fee = Decimal("0") if waive_fee else cancellation_fee(booking, by)
     freed_slot = by == "customer" and booking.partner_id and booking.status not in (S.PAYMENT_PENDING, S.SEARCHING)
     transition(booking, S.CANCELLED, actor, f"Cancelled by {by}: {reason}")
     booking.cancelled_by, booking.cancel_reason = by, reason
@@ -598,3 +618,4 @@ def cancel(booking, actor, by, reason, waive_fee=False):
         audit(actor, "booking_force_cancel", booking, reason=reason)
     if freed_slot:
         backfill_freed_slot(booking)
+    return booking
