@@ -65,6 +65,22 @@ class CancelPolicyTests(TestCase):
             self.assertEqual(pro.post(f"/api/v1/bookings/{bid}/arrived/").status_code, 200)
         return pro
 
+    def cancel_paying(self, bid, reason="Not needed", client=None):
+        """Customer cancels; if a fee is due it must be paid first, then the booking is cancelled."""
+        client = client or self.cust
+        r = client.post(f"/api/v1/bookings/{bid}/cancel/", {"reason": reason}, format="json")
+        if r.status_code == 402:
+            self.assertEqual(r.data["code"], "CANCEL_FEE_REQUIRED")
+            self.assertEqual(Booking.objects.get(pk=bid).status not in ("cancelled",), True)  # nothing cancelled yet
+            pay = client.post("/api/v1/payments/initiate/", {"purpose": "cancel_fee", "booking_id": bid, "reason": reason},
+                              format="json")
+            self.assertEqual(pay.status_code, 200, pay.data)
+            v = client.post("/api/v1/payments/verify/", {"payment_id": pay.data["payment_id"]}, format="json")
+            self.assertEqual(v.data["status"], "success", v.data)
+            return client.get(f"/api/v1/bookings/{bid}/").data
+        self.assertEqual(r.status_code, 200, r.data)
+        return r.data
+
     def expected_fee(self, bid, pct):
         b = Booking.objects.get(pk=bid)
         value = b.subtotal + b.visit_charge + b.addons_total + b.supplies_charge - b.discount
@@ -72,19 +88,27 @@ class CancelPolicyTests(TestCase):
         return min(max(base, (value * pct / 100).quantize(Decimal("0.01"))), Decimal("500"))
 
     # ------------------------------------------------------------------
-    def test_on_the_way_cash_cancel_becomes_due_and_is_paid_to_partner_on_next_booking(self):
+    def test_cash_cancel_requires_paying_fee_first_then_cancels_and_credits_partner(self):
         bid = self.book_direct(self.quickfix, qty=3)
         self.dispatch(bid, "9000000002")
         fee = self.expected_fee(bid, 20)
-        self.assertEqual(Decimal(str(self.cust.get(f"/api/v1/bookings/{bid}/cancel-preview/").data["fee"])), fee)
+        prev = self.cust.get(f"/api/v1/bookings/{bid}/cancel-preview/").data
+        self.assertEqual((Decimal(str(prev["fee"])), Decimal(str(prev["pay_now"]))), (fee, fee))
         r = self.cust.post(f"/api/v1/bookings/{bid}/cancel/", {"reason": "Not home"}, format="json")
-        self.assertEqual(r.data["status"], "cancelled")
-        self.assertEqual(Decimal(r.data["cancellation_fee"]), fee)
-        due = CustomerDue.objects.get(source_booking_id=bid)
-        self.assertEqual((due.amount, due.status), (fee, "open"))
-        self.assertEqual(wallet_sum(self.quickfix, "cancel_compensation"), 0)  # nothing collected yet
+        self.assertEqual((r.status_code, r.data["code"]), (402, "CANCEL_FEE_REQUIRED"))
+        self.assertEqual(Booking.objects.get(pk=bid).status, "on_the_way")  # not cancelled without payment
+        b = self.cancel_paying(bid, "Not home")
+        self.assertEqual(b["status"], "cancelled")
+        self.assertEqual(Decimal(b["cancellation_fee"]), fee)
+        self.assertEqual(b["cancel_reason"], "Not home")
+        self.assertFalse(CustomerDue.objects.exists())
+        self.assertEqual(wallet_sum(self.quickfix, "cancel_compensation"), (fee * 80 / 100).quantize(Decimal("0.01")))
 
-        # next booking carries the due and pays it on completion
+    def test_no_show_due_is_added_to_next_booking_and_paid_to_partner(self):
+        bid = self.book_direct(self.quickfix, qty=2)
+        pro = self.dispatch(bid, "9000000002", upto="arrived")
+        pro.post(f"/api/v1/bookings/{bid}/no-show/")
+        fee = CustomerDue.objects.get(source_booking_id=bid).amount
         nid = self.book_direct(self.quickfix, service_name="Electrician")
         nb = Booking.objects.get(pk=nid)
         self.assertEqual(nb.previous_dues, fee)
@@ -92,12 +116,21 @@ class CancelPolicyTests(TestCase):
         pro.post(f"/api/v1/bookings/{nid}/start/", {"otp": nb.start_otp}, format="json")
         r = pro.post(f"/api/v1/bookings/{nid}/complete/", {"otp": nb.end_otp}, format="json")
         self.assertEqual(r.data["status"], "completed", r.data)
-        due.refresh_from_db()
-        self.assertEqual(due.status, "recovered")
+        self.assertEqual(CustomerDue.objects.get(source_booking_id=bid).status, "recovered")
         comp = (fee * 80 / 100).quantize(Decimal("0.01"))
         self.assertEqual(wallet_sum(self.quickfix, "cancel_compensation"), comp)
         self.assertEqual(wallet_sum(self.quickfix, "dues_collected"), -fee)  # partner holds that cash
-        self.assertEqual(Booking.objects.get(pk=bid).compensation_amount, comp)
+
+    def test_fee_payment_after_job_started_is_refunded(self):
+        bid = self.book_direct(self.quickfix)
+        self.dispatch(bid, "9000000002")
+        pay = self.cust.post("/api/v1/payments/initiate/", {"purpose": "cancel_fee", "booking_id": bid, "reason": "x"},
+                             format="json").data
+        Booking.objects.filter(pk=bid).update(status="in_progress")  # job started before the payment completed
+        self.cust.post("/api/v1/payments/verify/", {"payment_id": pay["payment_id"]}, format="json")
+        b = Booking.objects.get(pk=bid)
+        self.assertEqual(b.status, "in_progress")
+        self.assertEqual(b.payments.get(purpose="cancel_fee").refunds.get().amount, Decimal(str(pay["amount"])))
 
     def test_arrived_online_cancel_keeps_fee_refunds_rest_and_credits_partner(self):
         bid = self.book_direct(self.quickfix, mode="online", qty=2)
@@ -124,8 +157,8 @@ class CancelPolicyTests(TestCase):
         AppSetting.objects.create(key="late_cancel_fee_cap", value=50)
         bid = self.book_direct(self.quickfix, qty=5)
         self.dispatch(bid, "9000000002", upto="arrived")
-        r = self.cust.post(f"/api/v1/bookings/{bid}/cancel/", {"reason": "x"}, format="json")
-        self.assertEqual(Decimal(r.data["cancellation_fee"]), Decimal("50.00"))
+        b = self.cancel_paying(bid, "x")
+        self.assertEqual(Decimal(b["cancellation_fee"]), Decimal("50.00"))
 
     def test_no_show_charges_arrived_fee(self):
         bid = self.book_direct(self.quickfix, qty=2)
@@ -169,8 +202,7 @@ class CancelPolicyTests(TestCase):
         self.assertFalse(BookingOffer.objects.filter(booking_id=job, partner=p).exists())
 
         # customer cancels late -> P's professional is free -> P gets the open job
-        r = self.cust.post(f"/api/v1/bookings/{bid}/cancel/", {"reason": "Not needed"}, format="json")
-        fee = Decimal(r.data["cancellation_fee"])
+        fee = Decimal(self.cancel_paying(bid, "Not needed")["cancellation_fee"])
         self.assertGreater(fee, 0)
         offer = BookingOffer.objects.get(booking_id=job, partner=p)
         self.assertEqual(offer.backfill_for_id, bid)
@@ -180,14 +212,63 @@ class CancelPolicyTests(TestCase):
         cancelled = Booking.objects.get(pk=bid)
         half = (fee / 2).quantize(Decimal("0.01"))
         self.assertEqual(cancelled.fee_refunded, half)
-        self.assertEqual(CustomerDue.objects.get(source_booking_id=bid).amount, fee - half)
+        self.assertEqual(cancelled.payments.get(purpose="cancel_fee").refunds.get().amount, half)
+        self.assertEqual(wallet_sum(p, "cancel_compensation") + wallet_sum(p, "cancel_compensation_adjust"),
+                         ((fee - half) * 80 / 100).quantize(Decimal("0.01")))
 
     def test_cancelling_a_booking_that_carries_dues_reopens_them(self):
         bid = self.book_direct(self.quickfix)
-        self.dispatch(bid, "9000000002")
-        self.cust.post(f"/api/v1/bookings/{bid}/cancel/", {"reason": "x"}, format="json")
+        pro = self.dispatch(bid, "9000000002", upto="arrived")
+        pro.post(f"/api/v1/bookings/{bid}/no-show/")
         nid = self.book_direct(self.quickfix, service_name="Electrician")
         self.assertEqual(CustomerDue.objects.get(source_booking_id=bid).status, "added")
-        self.cust.post(f"/api/v1/bookings/{nid}/cancel/", {"reason": "y"}, format="json")
+        self.cancel_paying(nid, "y")
         due = CustomerDue.objects.get(source_booking_id=bid)
         self.assertEqual((due.status, due.recovered_in_id), ("open", None))
+
+
+@override_settings(OTP_DEBUG=True, PAYMENT_GATEWAY="mock", RAZORPAY_WEBHOOK_SECRET="whsec")
+class UpiQrTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        call_command("seed_demo", verbosity=0)
+        AppSetting.objects.create(key="early_start_hours", value=72)
+
+    def test_qr_for_cancel_fee_and_webhook_cancels_booking(self):
+        import hashlib
+        import hmac
+        import json
+
+        cust = login("9000000005")
+        quickfix = AreaPartner.objects.get(display_name="QuickFix Home Services")
+        t = (timezone.localtime() + timedelta(days=1)).replace(hour=11, minute=0, second=0, microsecond=0)
+        svc = Service.objects.get(name="Plumber")
+        item = quickfix.rate_card.filter(service_item__service=svc).first().service_item_id
+        addr = cust.get("/api/v1/addresses/").data[0]["id"]
+        bid = cust.post("/api/v1/bookings/", {"service_id": svc.id, "partner_id": quickfix.id, "address_id": addr,
+                                              "items": [{"service_item": item}], "scheduled_start": t.isoformat(),
+                                              "payment_mode": "cash"}, format="json").data["id"]
+        partner = login("9000000002")
+        partner.post(f"/api/v1/bookings/{bid}/accept/")
+        cw = Coworker.objects.filter(partner=quickfix, skills=svc).first()
+        partner.post(f"/api/v1/bookings/{bid}/assign/", {"coworker_ids": [cw.id]}, format="json")
+        login(cw.phone).post(f"/api/v1/bookings/{bid}/on-the-way/")
+
+        pay = cust.post("/api/v1/payments/initiate/", {"purpose": "cancel_fee", "booking_id": bid, "reason": "Busy"},
+                        format="json").data
+        qr = cust.post(f"/api/v1/payments/{pay['payment_id']}/qr/").data
+        self.assertTrue(qr["upi_string"].startswith("upi://pay?"))
+        self.assertIn(f"am={pay['amount']}", qr["upi_string"])
+        self.assertEqual(cust.get(f"/api/v1/payments/{pay['payment_id']}/").data["status"], "created")
+
+        event = {"event": "qr_code.credited", "payload": {
+            "qr_code": {"entity": {"id": qr["qr_id"], "notes": {"payment_id": str(pay["payment_id"])}}},
+            "payment": {"entity": {"id": "pay_qr_1", "amount": int(Decimal(str(pay["amount"])) * 100)}}}}
+        body = json.dumps(event).encode()
+        sig = hmac.new(b"whsec", body, hashlib.sha256).hexdigest()
+        r = self.client.post("/api/v1/payments/webhook/razorpay/", body, content_type="application/json",
+                             HTTP_X_RAZORPAY_SIGNATURE=sig)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(cust.get(f"/api/v1/payments/{pay['payment_id']}/").data["status"], "success")
+        b = Booking.objects.get(pk=bid)
+        self.assertEqual((b.status, b.cancel_reason), ("cancelled", "Busy"))
