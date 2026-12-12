@@ -92,7 +92,7 @@ class PricePreviewView(APIView):
         return Response({
             "lines": [{k: v for k, v in l.items() if k != "service_item"} | {"service_item": l["service_item"].id} for l in q["lines"]],
             **{k: q[k] for k in ("subtotal", "visit_charge", "discount", "convenience_fee", "tax", "total", "duration_minutes",
-                                 "bring_supplies", "supplies_charge", "supplies_list")},
+                                 "bring_supplies", "supplies_charge", "supplies_list", "previous_dues")},
             "coupon": q["offer"].code if q["offer"] else None,
         })
 
@@ -277,7 +277,7 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
     def no_show(self, request, pk=None):
         self._require("coworker", "partner")
         b = self.get_object()
-        svc.transition(b, S.NO_SHOW, request.user, request.data.get("note", "Customer not available"))
+        svc.no_show(b, request.user, request.data.get("note", "Customer not available"))
         return self._ok(b)
 
     # ---- customer actions ----
