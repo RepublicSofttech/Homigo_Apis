@@ -152,6 +152,12 @@ def mark_success(payment, gateway_payment_id="", raw=None):
         wallet_post(payment.user.partner, payment.amount, "topup", "Wallet top-up")
     elif payment.purpose == Payment.Purpose.TIP:
         settle_tip(payment.tip)
+    elif payment.purpose == Payment.Purpose.CANCEL_FEE:
+        from apps.bookings.services import cancel_after_fee_paid
+        b = payment.booking
+        b.amount_paid = money(b.amount_paid + payment.amount)
+        b.save(update_fields=["amount_paid"])
+        cancel_after_fee_paid(b, payment.user)
     return payment
 
 
