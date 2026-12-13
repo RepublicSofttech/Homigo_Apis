@@ -643,3 +643,44 @@ def cancel(booking, actor, by, reason, waive_fee=False, fee=None):
     if freed_slot:
         backfill_freed_slot(booking)
     return booking
+
+
+def _already_notified(user, event, booking):
+    from apps.notifications.models import Notification
+    return Notification.objects.filter(user=user, event=event, data__booking_id=booking.id).exists()
+
+
+def process_missed_bookings(now=None):
+    """Bookings nobody acted on in time (the job runs every minute):
+    - confirmed, no professional assigned, start within `assign_reminder_minutes` -> remind the partner once
+    - assigned/confirmed, start + `coworker_late_grace_minutes` passed and travel not started -> alert partner and pro once
+    - still confirmed/assigned `missed_booking_cancel_minutes` after the start -> cancel by system, full refund,
+      customer told no professional was available."""
+    now = now or timezone.now()
+    done = 0
+    soon = now + timedelta(minutes=int(get_setting("assign_reminder_minutes")))
+    for b in Booking.objects.filter(status=S.CONFIRMED, scheduled_start__lte=soon, scheduled_start__gt=now,
+                                    partner__isnull=False).select_related("partner__owner", "service"):
+        owner = b.partner.owner
+        if not _already_notified(owner, "assign_reminder", b):
+            notify(owner, "assign_reminder", "Assign a professional",
+                   f"{b.booking_no} ({b.service.name}) starts at {timezone.localtime(b.scheduled_start):%I:%M %p} "
+                   "and no professional is assigned yet.", booking_id=b.id)
+            done += 1
+    late = now - timedelta(minutes=int(get_setting("coworker_late_grace_minutes")))
+    for b in Booking.objects.filter(status__in=[S.CONFIRMED, S.ASSIGNED], scheduled_start__lt=late,
+                                    partner__isnull=False).select_related("partner__owner"):
+        owner = b.partner.owner
+        if not _already_notified(owner, "pro_not_started", b):
+            notify(owner, "pro_not_started", "Customer is waiting",
+                   f"{b.booking_no}: the booking time has passed and travel has not started. "
+                   "Start now or the booking will be cancelled and refunded.", booking_id=b.id)
+            for c in b.active_coworkers:
+                notify(c.user, "pro_not_started", "Customer is waiting",
+                       f"{b.booking_no}: start travel now.", booking_id=b.id)
+            done += 1
+    cutoff = now - timedelta(minutes=int(get_setting("missed_booking_cancel_minutes")))
+    for b in Booking.objects.filter(status__in=[S.CONFIRMED, S.ASSIGNED], scheduled_start__lt=cutoff):
+        cancel(b, None, "system", f"{NO_PRO_REASON} came at the booking time", waive_fee=True)
+        done += 1
+    return done
