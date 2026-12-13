@@ -35,6 +35,10 @@ DEFAULTS = {
     # Customer 4: support line shown in the app (Call support / SOS). A real IVR number can replace it later.
     "support_phone": "",
     "emergency_phone": "112",
+    # Missed bookings: remind the partner to assign before the slot, alert when the pro has not started,
+    # and cancel with a full refund when nobody came (confirmed/assigned and this many minutes past the start).
+    "assign_reminder_minutes": 60,
+    "missed_booking_cancel_minutes": 60,
 }
 
 
