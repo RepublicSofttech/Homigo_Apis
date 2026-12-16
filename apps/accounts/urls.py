@@ -14,4 +14,7 @@ urlpatterns = [
     path("auth/logout/", views.LogoutView.as_view()),
     path("me/", views.MeView.as_view()),
     path("me/avatar/", views.AvatarView.as_view()),
+    path("me/delete/", views.DeleteAccountView.as_view()),
+    path("auth/google/", views.GoogleLoginView.as_view()),
+    path("auth/google/config/", views.GoogleConfigView.as_view()),
 ] + router.urls

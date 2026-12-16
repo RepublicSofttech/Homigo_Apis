@@ -130,7 +130,7 @@ REST_FRAMEWORK = {
     "PAGE_SIZE": 20,
     "EXCEPTION_HANDLER": "apps.core.exceptions.api_exception_handler",
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
-    "DEFAULT_THROTTLE_RATES": {"otp": "5/min"},
+    "DEFAULT_THROTTLE_RATES": {"otp": "5/min", "lead": "10/hour", "contact": "5/hour"},
 }
 
 REST_KNOX = {"TOKEN_TTL": None, "AUTH_HEADER_PREFIX": "Token"}
@@ -147,6 +147,8 @@ CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS", "http://localhost:5173")
 # ---- Homigo business settings ----
 # When true, the OTP is returned in the API response (for local development only).
 OTP_DEBUG = env_bool("OTP_DEBUG", False)
+# Google sign-in: OAuth 2.0 Web client ID from Google Cloud Console (empty = button hidden)
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 OTP_TTL_SECONDS = int(os.getenv("OTP_TTL_SECONDS", "300"))
 OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
 SMS_BACKEND = os.getenv("SMS_BACKEND", "console")  # console | msg91 | fast2sms | twilio
