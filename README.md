@@ -53,8 +53,11 @@ python manage.py test tests
 ### Scheduled job (every minute)
 
 ```bash
-python manage.py process_sla
+python manage.py process_sla            # one run, for cron
+python manage.py process_sla --loop 10  # keeps running, checks every 10 seconds (use this on the server)
 ```
+A partner has 1 minute to accept, so use `--loop 10`: cron runs only once a minute and can be up to a minute late.
+
 Handles partner-acceptance SLA (fallback to next nearest partner → auto-cancel + refund), unpaid online bookings,
 subscription expiry after grace, and blocking coworkers with expired documents. Run it with cron / Render cron / AWS EventBridge.
 

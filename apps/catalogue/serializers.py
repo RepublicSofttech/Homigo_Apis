@@ -33,6 +33,9 @@ class ServiceSerializer(serializers.ModelSerializer):
         """Lowest price any verified partner charges for this service (admin no longer sets prices)."""
         from django.db.models import Min
 
+        near = self.context.get("near_prices")
+        if near is not None:  # the list was asked for with lat/lng
+            return near.get(obj.pk)
         from apps.partners.models import RateCardItem
         return RateCardItem.objects.filter(
             service_item__service=obj, service_item__is_active=True, is_active=True,

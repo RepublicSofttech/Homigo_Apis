@@ -1,4 +1,4 @@
-from django.db.models import Avg, Count, Q
+from django.db.models import Avg, Count, F, Min, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import mixins, permissions, viewsets
 from rest_framework.decorators import action
@@ -37,6 +37,26 @@ def is_admin(request):
     return u.is_authenticated and (u.user_type == "admin" or u.is_superuser)
 
 
+def near_prices(lat, lng):
+    """{service_id: lowest price} among live partners whose service area covers this point."""
+    from apps.core.utils import bounding_box, haversine_km
+    from apps.partners.models import AreaPartner, RateCardItem
+
+    lat_min, lat_max, lng_min, lng_max = bounding_box(lat, lng, 60)
+    ids = [p.pk for p in AreaPartner.objects.filter(
+        verification_status="approved", account_status="active", bank_account__is_verified=True,
+        latitude__range=(lat_min, lat_max), longitude__range=(lng_min, lng_max))
+        if haversine_km(lat, lng, p.latitude, p.longitude) <= float(p.service_radius_km)
+        and not p.on_holiday and p.active_subscription()]
+    rows = RateCardItem.objects.filter(
+        partner_id__in=ids, is_active=True, service_item__is_active=True,
+        partner__partnerservice__service=F("service_item__service"), partner__partnerservice__is_active=True,
+        partner__coworkers__skills=F("service_item__service"), partner__coworkers__verification_status="approved",
+        partner__coworkers__status="active",
+    ).values("service_item__service").annotate(v=Min("price")).order_by()
+    return {r["service_item__service"]: r["v"] for r in rows}
+
+
 class CategoryViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAdminOrReadOnly]
     serializer_class = ServiceCategorySerializer
@@ -64,6 +84,18 @@ class ServiceViewSet(viewsets.ModelViewSet):
             qs = qs.filter(Q(name__icontains=q) | Q(synonyms__icontains=q) | Q(category__name__icontains=q)
                            | Q(items__name__icontains=q)).distinct()
         return qs
+
+    def get_serializer_context(self):
+        """?lat=&lng= -> "from" prices of partners who really serve that place, not the cheapest one in India."""
+        ctx = super().get_serializer_context()
+        if self.action == "list" and self.request:
+            try:
+                lat, lng = float(self.request.query_params["lat"]), float(self.request.query_params["lng"])
+            except (KeyError, ValueError):
+                return ctx
+            if abs(lat) <= 90 and abs(lng) <= 180:
+                ctx["near_prices"] = near_prices(lat, lng)
+        return ctx
 
     @action(detail=True, methods=["get"], permission_classes=[permissions.AllowAny])
     def reviews(self, request, pk=None):
