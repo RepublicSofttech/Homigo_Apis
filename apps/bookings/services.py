@@ -207,8 +207,22 @@ def transition(booking, to_status, actor=None, note=""):
 
 
 def sla_minutes(booking):
-    key = "acceptance_sla_minutes_instant" if booking.booking_type == "instant" else "acceptance_sla_minutes_other"
+    if booking.parent_booking_id:
+        key = "acceptance_sla_minutes_rework"
+    elif booking.booking_type == "instant":
+        key = "acceptance_sla_minutes_instant"
+    else:
+        key = "acceptance_sla_minutes_other"
     return int(get_setting(key))
+
+
+def minutes_text(n):
+    return f"{n} minute" if n == 1 else f"{n} minutes"
+
+
+def seconds_left(due_at):
+    """Sent to the apps instead of a clock time, so a wrong clock on a phone cannot break the countdown."""
+    return max(int((due_at - timezone.now()).total_seconds()), 0) if due_at else None
 
 
 @transaction.atomic
@@ -267,11 +281,15 @@ def create_booking(user, service, partner, address, items, scheduled_start, book
 
 
 def send_to_partner(booking):
-    booking.sla_due_at = timezone.now() + timedelta(minutes=sla_minutes(booking))
+    limit = sla_minutes(booking)
+    booking.sla_due_at = timezone.now() + timedelta(minutes=limit)
     booking.save(update_fields=["sla_due_at"])
     notify(booking.partner.owner, "booking_new", f"New booking {booking.booking_no}",
-           f"{booking.service.name} on {timezone.localtime(booking.scheduled_start):%d %b, %I:%M %p}. Accept within SLA.",
+           f"{booking.service.name} on {timezone.localtime(booking.scheduled_start):%d %b, %I:%M %p}. Accept within {minutes_text(limit)}.",
            booking_id=booking.id)
+    notify(booking.customer, "booking_requested", "Request sent",
+           f"Waiting for {booking.partner.display_name} to accept booking {booking.booking_no}. "
+           f"They have {minutes_text(limit)}.", booking_id=booking.id)
 
 
 def on_payment_success(booking):
@@ -326,7 +344,42 @@ def broadcast_next_round(booking, actor=None):
         notify(p.owner, "job_request", f"New job request: {booking.service.name}",
                f"{timezone.localtime(booking.scheduled_start):%d %b, %I:%M %p} · {dist} km away · {booking.address.get('city')}. "
                "First partner to accept gets the job.", booking_id=booking.id)
+    if booking.broadcast_round > 1:  # round 1 is announced by reject_or_fallback
+        notify(booking.customer, "booking_reassigned", "Still finding a professional",
+               f"Nobody has accepted booking {booking.booking_no} yet, so we asked more professionals near you.",
+               booking_id=booking.id)
     return offers
+
+
+@transaction.atomic
+def expire_if_due(booking_id):
+    """Move a booking on when its accept time is over. Called by process_sla and whenever the customer or
+    partner app asks for live status, so the limit is kept to the second while someone is watching."""
+    booking = Booking.objects.select_for_update().get(pk=booking_id)
+    if not booking.sla_due_at or booking.sla_due_at > timezone.now():
+        return False
+    if booking.status == S.PENDING_ACCEPTANCE:
+        reject_or_fallback(booking, None, f"not accepted in {minutes_text(sla_minutes(booking))}", auto=True)
+    elif booking.status == S.SEARCHING:
+        broadcast_next_round(booking)
+    else:
+        return False
+    return True
+
+
+def expire_due(bookings):
+    ids = bookings.filter(status__in=[S.PENDING_ACCEPTANCE, S.SEARCHING], sla_due_at__lt=timezone.now())
+    return sum(expire_if_due(pk) for pk in list(ids.values_list("pk", flat=True)))
+
+
+@transaction.atomic
+def accept_direct(booking_id, actor):
+    """The chosen partner accepts. Locked, so an accept and the time limit can never both win."""
+    booking = Booking.objects.select_for_update().get(pk=booking_id)
+    if booking.status == S.PENDING_ACCEPTANCE and booking.sla_due_at and booking.sla_due_at < timezone.now():
+        raise BusinessError("OFFER_EXPIRED", "The time to accept this booking is over.", 410)
+    accept(booking, actor)
+    return booking
 
 
 @transaction.atomic
@@ -385,6 +438,9 @@ def reject_or_fallback(booking, actor, reason="", auto=False):
     booking.fallback_count += 1
     booking.save()
     transition(booking, S.SEARCHING, actor, f"{old_partner} could not take it: {reason or 'not accepted'}")
+    if auto:
+        notify(old_partner.owner, "booking_missed", "Booking missed",
+               f"Booking {booking.booking_no} was not accepted in time, so it is no longer yours.")
     offers = broadcast_next_round(booking, actor)
     if offers:
         notify(booking.customer, "booking_reassigned", "Finding the best provider",
@@ -431,6 +487,17 @@ def check_otp(booking, entered, which):
         raise BusinessError("INVALID_OTP", "OTP does not match. Ask the customer for the correct OTP.")
 
 
+def pending_addons(booking):
+    return booking.items.filter(is_addon=True, addon_status="pending")
+
+
+def check_no_pending_addons(booking):
+    """No payment or completion while the customer still has to answer an extra item."""
+    names = ", ".join(pending_addons(booking).values_list("name", flat=True))
+    if names:
+        raise BusinessError("ADDON_PENDING", f"Waiting for the customer to approve or reject: {names}.")
+
+
 def recalc_total(booking):
     approved = booking.items.filter(is_addon=True, addon_status="approved")
     booking.addons_total = money(sum((i.total for i in approved), Decimal("0")))
@@ -441,10 +508,9 @@ def recalc_total(booking):
 
 @transaction.atomic
 def complete(booking, actor, otp=None, by_customer=False):
+    check_no_pending_addons(booking)
     if not by_customer:
         check_otp(booking, otp, "end")
-    if booking.items.filter(addon_status="pending").exists():
-        raise BusinessError("ADDON_PENDING", "Customer must approve or reject pending add-ons first.")
     if booking.status == S.IN_PROGRESS:
         transition(booking, S.COMPLETION_REQUESTED, actor, "Work finished")
     transition(booking, S.COMPLETED, actor, "Completed")
@@ -495,6 +561,30 @@ def cancellation_fee(booking, by):
     if hours_left < float(get_setting("free_cancel_hours")) and booking.status not in (S.PAYMENT_PENDING, S.SEARCHING, S.PENDING_ACCEPTANCE):
         return min(money(get_setting("late_cancel_fee")), money(get_setting("late_cancel_fee_cap")))
     return Decimal("0")
+
+
+def cancellation_reason(booking, by, fee):
+    """One line for the cancel popup: why this fee (or why it is free)."""
+    if by != "customer":
+        return ""
+    if not fee:
+        if professional_is_late(booking):
+            return "Free: the professional is late."
+        if booking.status in (S.PAYMENT_PENDING, S.SEARCHING, S.PENDING_ACCEPTANCE):
+            return "Free: no professional has accepted yet."
+        return f"Free: more than {float(get_setting('free_cancel_hours')):g} hours are left before the visit."
+    cap = money(get_setting("late_cancel_fee_cap"))
+    if booking.status in (S.ON_THE_WAY, S.ARRIVED):
+        arrived = booking.status == S.ARRIVED
+        who = "The professional has arrived" if arrived else "The professional is on the way"
+        pct = Decimal(str(get_setting("late_cancel_percent_arrived" if arrived else "late_cancel_percent_on_the_way")))
+        share = money(job_value(booking) * pct / 100)
+        if fee == share:
+            return f"{who}: {pct.normalize():f}% of the job value ₹{job_value(booking)}."
+        if fee == cap:
+            return f"{who}: the highest cancellation fee applies."
+        return f"{who}: the visit charge applies."
+    return f"Less than {float(get_setting('free_cancel_hours')):g} hours are left before the visit."
 
 
 def fee_to_pay_now(booking, fee):

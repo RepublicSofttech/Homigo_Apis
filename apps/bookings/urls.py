@@ -10,6 +10,7 @@ urlpatterns = [
     path("services/<int:pk>/availability/", views.AvailabilityView.as_view()),
     path("slots/", views.SlotsView.as_view()),
     path("bookings/price-preview/", views.PricePreviewView.as_view()),
+    path("live/", views.LiveView.as_view()),
     path("coworker/jobs/", views.CoworkerJobsView.as_view()),
     path("partner/dashboard/", views.PartnerDashboardView.as_view()),
     path("admin/dashboard/", views.AdminDashboardView.as_view()),

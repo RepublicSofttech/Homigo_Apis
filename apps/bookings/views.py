@@ -1,6 +1,7 @@
 from datetime import date as date_cls
 from datetime import timedelta
 
+from django.db import transaction
 from django.db.models import Count, Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -170,8 +171,14 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
     def accept(self, request, pk=None):
         self._require("partner")
         b = self.get_object()
-        svc.accept(b, request.user)
-        return self._ok(b)
+        if svc.expire_if_due(b.pk):
+            raise BusinessError("OFFER_EXPIRED", "The time to accept this booking is over.", 410)
+        return self._ok(svc.accept_direct(b.pk, request.user))
+
+    def retrieve(self, request, *args, **kwargs):
+        # The customer watches this page while waiting, so keep the accept limit exact.
+        svc.expire_due(self.get_queryset().filter(pk=kwargs["pk"]).order_by().distinct())
+        return super().retrieve(request, *args, **kwargs)
 
     @action(detail=True, methods=["post"])
     def reject(self, request, pk=None):
@@ -231,6 +238,7 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
         svc.transition(b, S.IN_PROGRESS, request.user, "Work started (OTP verified" + (", kit carried)" if kit else ")"))
         b.started_at, b.supplies_confirmed = timezone.now(), kit and b.bring_supplies
         b.save(update_fields=["started_at", "supplies_confirmed"])
+        svc.notify(b.customer, "job_started", "Work started", f"Work on booking {b.booking_no} has started.", booking_id=b.id)
         return self._ok(b)
 
     @action(detail=True, methods=["post"])
@@ -259,13 +267,16 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
             item, is_material = None, bool(request.data.get("is_material", True))
         BookingItem.objects.create(booking=b, service_item=item, name=name, quantity=qty, unit_price=price,
                                    total=svc.money(price * qty), is_addon=True, is_material=is_material, addon_status="pending")
-        svc.notify(b.customer, "addon_raised", "Approve extra work", f"{name} x{qty} = ₹{svc.money(price * qty)}", booking_id=b.id)
+        svc.notify(b.customer, "addon_raised", "Approve extra work",
+                   f"{name} x{qty} = ₹{svc.money(price * qty)}. Please approve or reject it before you pay.", booking_id=b.id)
         return self._ok(b)
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic  # a wrong OTP must not leave the cash marked as collected
     def complete(self, request, pk=None):
         self._require("coworker", "partner")
         b = self.get_object()
+        svc.check_no_pending_addons(b)
         if b.payment_mode == "cash" and not b.cash_collected:
             # Coworker 2: "Payment taken" must be ticked before a cash job can be completed.
             if str(request.data.get("payment_collected", "")).lower() not in ("true", "1", "yes"):
@@ -282,6 +293,7 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
         b = self.get_object()
         if b.payment_mode != "cash":
             raise BusinessError("NOT_CASH", "This booking is prepaid.")
+        svc.check_no_pending_addons(b)
         b.cash_collected = True
         b.save(update_fields=["cash_collected"])
         return self._ok(b)
@@ -302,6 +314,15 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
         item.addon_status = "approved" if decision == "approve" else "rejected"
         item.save(update_fields=["addon_status"])
         svc.recalc_total(b)
+        approved = decision == "approve"
+        if approved and b.payment_mode == "cash" and b.cash_collected:
+            b.cash_collected = False  # the bill went up after payment: the rest still has to be collected
+            b.save(update_fields=["cash_collected"])
+        title = "Extra work approved" if approved else "Extra work rejected"
+        text = f"{item.name} x{item.quantity} on {b.booking_no}. " + (
+            f"New total ₹{b.total}." if approved else "Do not do or charge for this item.")
+        for u in {c.user for c in b.active_coworkers} | {b.partner.owner}:
+            svc.notify(u, "addon_decision", title, text, booking_id=b.id)
         return self._ok(b)
 
     @action(detail=True, methods=["post"], url_path="confirm-completion")
@@ -317,6 +338,7 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
     def request_completion(self, request, pk=None):
         self._require("coworker", "partner")
         b = self.get_object()
+        svc.check_no_pending_addons(b)
         svc.transition(b, S.COMPLETION_REQUESTED, request.user, "Work finished, waiting for customer")
         svc.notify(b.customer, "completion_requested", "Work finished", f"Share end OTP {b.end_otp} or confirm in app.", booking_id=b.id)
         return self._ok(b)
@@ -366,7 +388,7 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
         b = self.get_object()
         role = "admin" if request.user.is_superuser else request.user.user_type
         fee = svc.cancellation_fee(b, role)
-        return Response({"fee": fee, "refund": max(b.amount_paid - fee, 0), "pay_now": svc.fee_to_pay_now(b, fee)})
+        return Response({"fee": fee, "reason": svc.cancellation_reason(b, role, fee), "refund": max(b.amount_paid - fee, 0), "pay_now": svc.fee_to_pay_now(b, fee)})
 
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
@@ -411,6 +433,53 @@ class JobRequestViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     def decline(self, request, pk=None):
         svc.decline_offer(self._offer(pk), request.user, request.data.get("reason", ""))
         return Response({"message": "Declined"})
+
+
+class LiveView(APIView):
+    """GET /live/ - one light call the apps repeat every few seconds: unread notifications, menu counts and
+    whatever needs an answer now (partner: bookings to accept, customer: extra work to approve)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        u = request.user
+        data = {"counts": {}, "requests": [], "addons": []}
+        if u.user_type == "customer":
+            mine = Booking.objects.filter(customer=u)
+            svc.expire_due(mine)
+            waiting = (mine.filter(items__is_addon=True, items__addon_status="pending", status__in=OPEN_STATUSES)
+                       .distinct().order_by("pk").select_related("service"))
+            data["addons"] = [{
+                "booking_id": b.id, "booking_no": b.booking_no, "service_name": b.service.name, "total": b.total,
+                "items": [{"id": i.id, "name": i.name, "quantity": i.quantity, "total": i.total, "is_material": i.is_material}
+                          for i in svc.pending_addons(b)],
+            } for b in waiting]
+            data["counts"]["bookings"] = len(waiting)
+        elif u.user_type == "partner":
+            partner = AreaPartner.objects.filter(owner=u).first()
+            if partner:
+                svc.expire_due(Booking.objects.filter(partner=partner))
+                direct = list(Booking.objects.filter(partner=partner, status=S.PENDING_ACCEPTANCE)
+                              .select_related("service").order_by("sla_due_at"))
+                offers = list(BookingOffer.objects.filter(
+                    partner=partner, status=BookingOffer.Status.PENDING, booking__status=S.SEARCHING,
+                    expires_at__gt=timezone.now()).select_related("booking__service").order_by("expires_at"))
+                data["requests"] = [self._request("booking", b.id, b, b.sla_due_at) for b in direct] + \
+                                   [self._request("offer", o.id, o.booking, o.expires_at, o.distance_km) for o in offers]
+                data["counts"] = {"requests": len(offers), "bookings": len(direct)}
+        elif u.user_type == "coworker":
+            data["counts"]["jobs"] = Booking.objects.filter(
+                assignments__coworker__user=u, assignments__is_active=True, status=S.ASSIGNED).distinct().count()
+        data["unread"] = u.notifications.filter(read_at__isnull=True).count()  # last: the steps above may add some
+        return Response(data)
+
+    @staticmethod
+    def _request(kind, pk, b, due_at, distance=None):
+        value = b.subtotal + svc.booking_visit_due(b) + b.supplies_charge - b.partner_discount_share
+        return {"kind": kind, "id": pk, "booking_id": b.id, "booking_no": b.booking_no, "service_name": b.service.name,
+                "scheduled_start": b.scheduled_start, "city": b.address.get("city", ""), "payment_mode": b.payment_mode,
+                "job_value": value, "is_rework": bool(b.parent_booking_id),
+                "distance_km": b.distance_km if distance is None else distance, "seconds_left": svc.seconds_left(due_at)}
 
 
 class CoworkerJobsView(APIView):

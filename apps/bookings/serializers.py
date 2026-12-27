@@ -101,13 +101,14 @@ class BookingSerializer(serializers.ModelSerializer):
         return hasattr(obj, "review")
 
     def to_representation(self, obj):
-        from .services import NO_PRO_REASON, booking_visit_due
+        from .services import NO_PRO_REASON, booking_visit_due, seconds_left
         data = super().to_representation(obj)
         role = self._role()
         if role != "customer":
             data.pop("start_otp", None)
             data.pop("end_otp", None)
         data["visit_charge_due"] = booking_visit_due(obj)
+        data["seconds_left"] = seconds_left(obj.sla_due_at) if obj.status in ("pending_acceptance", "searching") else None
         # Customer 2: a booking nobody could take is shown as "no professional available", not a plain cancellation
         data["no_pro_available"] = obj.status == "cancelled" and obj.cancelled_by == "system" and \
             (obj.cancel_reason or "").startswith(NO_PRO_REASON)
@@ -175,6 +176,7 @@ class JobRequestSerializer(serializers.ModelSerializer):
     service_name = serializers.CharField(source="booking.service.name", read_only=True)
     scheduled_start = serializers.DateTimeField(source="booking.scheduled_start", read_only=True)
     scheduled_end = serializers.DateTimeField(source="booking.scheduled_end", read_only=True)
+    seconds_left = serializers.SerializerMethodField()
     area = serializers.SerializerMethodField()
     items = serializers.SerializerMethodField()
     payment_mode = serializers.CharField(source="booking.payment_mode", read_only=True)
@@ -186,7 +188,12 @@ class JobRequestSerializer(serializers.ModelSerializer):
         model = BookingOffer
         fields = ["id", "booking_id", "booking_no", "service_name", "scheduled_start", "scheduled_end", "area", "items",
                   "bring_supplies", "supplies_list",
-                  "payment_mode", "job_value", "notes", "distance_km", "round", "status", "expires_at", "created_at"]
+                  "payment_mode", "job_value", "notes", "distance_km", "round", "status", "expires_at", "seconds_left",
+                  "created_at"]
+
+    def get_seconds_left(self, obj):
+        from .services import seconds_left
+        return seconds_left(obj.expires_at)
 
     def get_area(self, obj):
         a = obj.booking.address

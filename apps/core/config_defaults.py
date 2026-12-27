@@ -7,8 +7,10 @@ DEFAULTS = {
     "convenience_fee": 29,
     "gst_percent": 18,
     "default_commission_percent": 20,
-    "acceptance_sla_minutes_instant": 10,
-    "acceptance_sla_minutes_other": 60,
+    # The customer is waiting on screen: a partner gets 1 minute, then the job goes to other nearby partners.
+    "acceptance_sla_minutes_instant": 1,
+    "acceptance_sla_minutes_other": 1,
+    "acceptance_sla_minutes_rework": 60,  # free warranty rework stays with the same partner, so it gets longer
     "slot_minutes": 60,
     "working_hours_start": "08:00",
     "working_hours_end": "20:00",
@@ -30,7 +32,7 @@ DEFAULTS = {
     "min_coworkers_default": 1,
     "early_start_hours": 2,
     "broadcast_batch_size": 3,
-    "broadcast_round_minutes": 5,
+    "broadcast_round_minutes": 1,
     "broadcast_max_rounds": 3,
     "tip_max_amount": 1000,
     "tip_window_days": 7,
